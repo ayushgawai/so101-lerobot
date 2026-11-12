@@ -1,70 +1,93 @@
 <#
 .SYNOPSIS
-  Run policy inference on the SO-101 for the eval scoresheet, with optional
-  cache clearing and easily overridable parameters.
+  Run one condition of the paired ACT vs SmolVLA benchmark (ACT_SmolVLA_160_trial_benchmark.xlsx)
+  with spoken setup instructions and a start prompt before every trial.
 
 .DESCRIPTION
-  Wraps `lerobot-rollout --strategy.type=episodic` (run via the venv python; LeRobot 0.6.1
-  moved policy deployment out of `lerobot-record`) with the eval defaults for
-  the eval-scoresheet protocol: 50 episodes, both USB cameras, AMP on, camera
-  display on. The policy type is read from the checkpoint, so the same wrapper
-  drives ACT and SmolVLA. Between episodes the arm returns to its start pose.
+  Launches scripts/run_benchmark.py in the project venv. Both policies are loaded once on one
+  robot connection and run in the workbook's paired order: each layout is run with ACT and
+  SmolVLA back to back (ACT first on odd layouts, SmolVLA first on even ones).
 
-  -Policy picks the checkpoint and eval dataset naming preset (act | smolvla);
-  both policies are scored against the same protocol and the same 50 random cube
-  positions. -Mode picks the scoresheet tab (fixed | random) and sets the eval
-  dataset repo id accordingly. -ClearCache deletes that dataset's local HF cache
-  dir first, so a crashed run can be restarted cleanly.
+  Per run:
+    1. Voice: new layout (with the condition's setup rule) for the first model, or "restore the
+       photographed layout, same position and cube rotation" for the second.
+    2. Prompt: [Enter] start / s skip / q quit. Nothing moves until you press Enter.
+    3. The policy runs with no time limit, and autonomous retries (re-grasps, recovery after the
+       arm displaces the cube) stay inside the same run. Tap Up arrow for every grasp attempt
+       (Down arrow undoes one); the count is spoken. Right arrow ends the trial, Left arrow
+       discards it and redoes the same run, Esc stops the session (the trial is not saved).
+    4. The arm returns home, the episode is saved, and you score the WHOLE run at the prompt:
+       Grasped on any attempt (y/n/i = invalid run), Placed eventually (y/n), grasp attempts
+       (pre-filled with the live count), how the run ended, final failure mode, notes.
+    5. The score goes into the condition tab's blue cells including Grasp attempts (column I),
+       plus outputs/benchmark/benchmark_log.csv (with end reason, stopping rule and dataset
+       episode index). An invalid run gets a repeat row and is re-run straight away.
 
-  Keyboard during recording: right-arrow ends the episode and saves,
-  Escape stops without saving.
+  -MaxAttempts N is the common stopping rule: the Up-arrow tap that would make attempt N+1 ends
+  the trial instead. The workbook leaves the rule undecided; pick one value and use it for both
+  models and every condition (0 = no limit, the default).
 
-  -EpisodeTime -1 drops the per-episode time cap, so an episode ends when you decide the trial is
-  over (right arrow) rather than after 60 s. The run stays bounded by -NumEpisodes.
+  The workbook is the progress record: run the same -Condition again to continue at the first
+  unscored row. Close the workbook in Excel during a session (the script waits if it is locked).
 
-.EXAMPLE
-  # ACT, fixed-position tab, fresh start
-  .\scripts\run_eval.ps1 -Mode fixed -ClearCache
-
-.EXAMPLE
-  # SmolVLA, random-position tab
-  .\scripts\run_eval.ps1 -Policy smolvla -Mode random -ClearCache
-
-.EXAMPLE
-  # No per-episode clock: each trial runs until you end it with the right arrow
-  .\scripts\run_eval.ps1 -Policy smolvla -Mode fixed -EpisodeTime -1 -ClearCache
-
-.EXAMPLE
-  # 3-episode sanity run before committing to the full 50
-  .\scripts\run_eval.ps1 -Policy smolvla -Mode fixed -NumEpisodes 3 -RepoId aakashv100/eval_sanity-smolvla -ClearCache
+  Episodes go to one eval dataset per model and condition: <RepoPrefix>-act-c<N> and
+  <RepoPrefix>-smolvla-c<N>, continued automatically when the local copy exists.
 
 .EXAMPLE
-  # Try a different checkpoint for a quick 5-episode sanity run
-  .\scripts\run_eval.ps1 -Mode fixed -Checkpoint outputs/train/act_so101_pick_cube_v2/checkpoints/030000/pretrained_model -NumEpisodes 5 -RepoId aakashv100/eval_sanity -ClearCache
+  # Condition 1 (fixed bowl, fixed cube)
+  .\scripts\run_eval.ps1 -Condition 1
+
+.EXAMPLE
+  # Same, with a common stopping rule of 3 grasp attempts per run
+  .\scripts\run_eval.ps1 -Condition 1 -MaxAttempts 3
+
+.EXAMPLE
+  # SmolVLA with Real-Time Chunking (ACT stays sync)
+  .\scripts\run_eval.ps1 -Condition 4 -MaxAttempts 4 -SmolVLAInference rtc
+
+.EXAMPLE
+  # Sanity check: scratch copy of the workbook and throwaway datasets, wiped on every start.
+  # Do run 1 (ACT) and run 2 (SmolVLA) on the same layout, then q at the next prompt.
+  .\scripts\run_eval.ps1 -Condition 1 -Sanity
+
+.EXAMPLE
+  # Condition 4, quieter session without voice, push both datasets when done
+  .\scripts\run_eval.ps1 -Condition 4 -NoVoice -PushToHub
 #>
 [CmdletBinding()]
 param(
-    # --- eval protocol ---
-    [ValidateSet("act", "smolvla")]
-    [string]$Policy      = "act",
-    [ValidateSet("fixed", "random")]
-    [string]$Mode        = "fixed",
-    [string]$RepoId      = "",                            # default: see $Presets below
-    [string]$RenameMap   = "",                            # default: see $Presets below
-    [int]$NumEpisodes    = 50,
-    [string]$Task        = "Pick up the cube and place it in the bowl",
-    [switch]$ClearCache,                                  # delete the eval dataset's local HF cache before running
-    [switch]$Resume,                                      # continue an interrupted run; -NumEpisodes = episodes to add THIS session
+    # --- benchmark ---
+    [Parameter(Mandatory = $true)]
+    [ValidateRange(1, 4)]
+    [int]$Condition,                                      # 1 fixed/fixed, 2 fixed bowl/varied cube, 3 varied bowl/fixed cube, 4 varied/varied
+    [string]$Workbook    = "ACT_SmolVLA_160_trial_benchmark.xlsx",
+    # Must match the training data's task string; SmolVLA is conditioned on it.
+    [string]$Task        = "Pick up the cube and place it in the box",
+    [ValidateRange(0, 100)]
+    [int]$MaxAttempts    = 0,                             # grasp-attempt stopping rule, same for both models; 0 = none
+    # rtc = Real-Time Chunking for SmolVLA (no ~0.3 s pause per chunk). ACT has no RTC and stays sync.
+    # Conditions 1-3 were run with sync; a condition run with rtc is not directly comparable to them.
+    [ValidateSet("sync", "rtc")]
+    [string]$SmolVLAInference = "sync",
+    # RTC tuning (only with -SmolVLAInference rtc; defaults = lerobot's). With the defaults each new chunk
+    # is only steered over the ~10 steps RTC skips anyway, and a new chunk is sampled every ~10 actions,
+    # which made grasping erratic. Higher horizon = smoother handoffs; lower threshold = fewer replans
+    # (keep it above ~12: one inference takes ~10 steps here).
+    [ValidateRange(1, 50)]
+    [int]$RtcExecutionHorizon = 10,
+    [ValidateRange(1, 50)]
+    [int]$RtcQueueThreshold   = 30,
+    [string]$RepoPrefix  = "aakashv100/eval_bench",
+    [switch]$PushToHub,
+    [switch]$Sanity,                                      # scratch workbook copy + eval_sanity-bench datasets, reset each start
 
-    # --- model ---
-    [string]$Checkpoint  = "",                            # default: see $Presets below
-    [string]$Device      = "cuda",                        # cuda | cpu
-    [switch]$NoAmp,                                       # disable mixed-precision inference
-    [switch]$CompilePolicy,                               # torch.compile the policy (slow first step, faster inference)
-    [int]$InterpolationMultiplier = 1,                    # sub-steps between policy actions; smooths slow policies
-    # SmolVLA only: flow-matching denoise steps per query, the main inference-latency
-    # knob. Measured on this machine: 10 -> 252 ms, 5 -> 143 ms, 2 -> 99 ms per query.
-    # 0 keeps the checkpoint's value (10).
+    # --- models (the checkpoints locked in the workbook's Instructions tab) ---
+    [string]$ActCheckpoint     = "outputs/train/act_so101_pick_place_random/checkpoints/030000/pretrained_model",
+    # 020000, not last: last is a symlink to it and could move.
+    [string]$SmolVLACheckpoint = "outputs/train/smolvla_pick_place_random_places/checkpoints/020000/pretrained_model",
+    [string]$Device      = "cuda",
+    [switch]$NoAmp,
+    # SmolVLA flow-matching denoise steps; 0 keeps the checkpoint's 10. Don't change mid-benchmark.
     [int]$DenoiseSteps   = 0,
 
     # --- robot / cameras ---
@@ -75,14 +98,11 @@ param(
     [int]$TopCamIndex     = 1,
     [int]$Fps             = 30,
     [switch]$NoDisplay,                                   # hide the side-by-side camera window
-    [switch]$NoReturnToStart,                             # don't drive the arm back to its start pose after each episode
 
-    # --- timing (seconds; 0 = keep lerobot defaults, -1 = no limit) ---
-    # -EpisodeTime -1 removes the 60 s cap: the rollout then ends on its terminal condition
-    # (right arrow when the trial is decided) instead of on the clock, which matters for SmolVLA
-    # because it can hesitate for tens of seconds before it starts moving.
-    [int]$EpisodeTime    = 0,
-    [int]$ResetTime      = 0
+    # --- voice ---
+    [switch]$NoVoice,
+    [ValidateRange(-10, 10)]
+    [int]$VoiceRate      = 1
 )
 
 $ErrorActionPreference = "Stop"
@@ -95,6 +115,32 @@ $Python = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path $Python)) {
     throw "venv python not found at $Python. Activate/create the project venv first."
 }
+foreach ($ckpt in @($ActCheckpoint, $SmolVLACheckpoint)) {
+    if (-not (Test-Path "$ckpt/config.json")) {
+        throw "Checkpoint not found: $ckpt (need the pretrained_model dir)."
+    }
+}
+if (-not (Test-Path $Workbook)) {
+    throw "Workbook not found: $Workbook (create it with scripts/make_paired_benchmark.py)."
+}
+
+$LogPath = "outputs/benchmark/benchmark_log.csv"
+if ($Sanity) {
+    # Leave the real scoresheet and benchmark datasets untouched: score into a fresh copy of the
+    # workbook and record into throwaway datasets, all reset at the start of every sanity run.
+    if ($PushToHub) { throw "-Sanity and -PushToHub are mutually exclusive." }
+    $SanityDir = "outputs/benchmark/sanity"
+    New-Item -ItemType Directory -Force $SanityDir | Out-Null
+    Copy-Item -Force $Workbook "$SanityDir/sanity_benchmark.xlsx"
+    $Workbook   = "$SanityDir/sanity_benchmark.xlsx"
+    $LogPath    = "$SanityDir/sanity_log.csv"
+    $RepoPrefix = "aakashv100/eval_sanity-bench"
+    Remove-Item -Force -ErrorAction SilentlyContinue $LogPath
+    foreach ($model in @("act", "smolvla")) {
+        $cache = Join-Path $env:USERPROFILE ".cache\huggingface\lerobot\aakashv100\eval_sanity-bench-$model-c$Condition"
+        if (Test-Path $cache) { Remove-Item -Recurse -Force -Confirm:$false $cache }
+    }
+}
 
 # Force UTF-8 so console logging doesn't crash on cp1252 Windows shells.
 $env:PYTHONUTF8 = "1"
@@ -106,113 +152,42 @@ $env:PYTHONIOENCODING = "utf-8"
 $env:OMP_NUM_THREADS = "1"
 $env:MKL_NUM_THREADS = "1"
 
-# Per-policy defaults. Both are evaluated on the same protocol; only the
-# checkpoint and the eval dataset name differ.
-# RenameMap: smolvla_base declares its cameras as observation.images.camera{1,2},
-# so the robot's keys have to be mapped onto them exactly as during training.
-# lerobot-rollout overrides the checkpoint's own rename step with this map, so
-# leaving it empty for SmolVLA would feed the policy camera keys it never saw.
-$Presets = @{
-    act = @{
-        Checkpoint = "outputs/train/act_so101_pick_cube_v2/checkpoints/060000/pretrained_model"
-        RepoId     = "aakashv100/eval_so101-pick-cube-v2-$Mode"
-        RenameMap  = ""
-    }
-    smolvla = @{
-        Checkpoint = "outputs/train/smolvla_so101_pick_cube/checkpoints/020000/pretrained_model"
-        RepoId     = "aakashv100/eval_so101-pick-cube-v2-smolvla-$Mode"
-        RenameMap  = "{observation.images.top_cam: observation.images.camera1, observation.images.gripper_cam: observation.images.camera2}"
-    }
-}
-$Preset = $Presets[$Policy]
-
-if ([string]::IsNullOrEmpty($RepoId)) {
-    $RepoId = $Preset.RepoId
-}
-if ([string]::IsNullOrEmpty($Checkpoint)) {
-    $Checkpoint = $Preset.Checkpoint
-}
-if (-not $PSBoundParameters.ContainsKey("RenameMap")) {
-    $RenameMap = $Preset.RenameMap
-}
-if ($RepoId -notmatch "/eval_") {
-    throw "Eval dataset repo_id must start with 'eval_' after the user name (got '$RepoId')."
-}
-if (-not (Test-Path "$Checkpoint/config.json")) {
-    throw "Checkpoint not found: $Checkpoint (need the pretrained_model dir)."
-}
-
-# --- Clear the local HF cache for this eval dataset ---
-$CacheDir = Join-Path $env:USERPROFILE ".cache\huggingface\lerobot\$($RepoId -replace '/', '\')"
-if ($Resume) {
-    if ($ClearCache) { throw "-Resume and -ClearCache are mutually exclusive." }
-    if (-not (Test-Path $CacheDir)) {
-        throw "Nothing to resume: no cache at $CacheDir"
-    }
-    Write-Host "Resuming into existing dataset ($CacheDir); recording $NumEpisodes MORE episodes." -ForegroundColor Yellow
-} elseif ($ClearCache) {
-    if (Test-Path $CacheDir) {
-        Write-Host "Clearing cache: $CacheDir" -ForegroundColor Yellow
-        Remove-Item -Recurse -Force -Confirm:$false $CacheDir
-    } else {
-        Write-Host "Cache already clean: $CacheDir" -ForegroundColor DarkGray
-    }
-} elseif (Test-Path $CacheDir) {
-    throw "Cache dir exists from a previous run: $CacheDir`nRe-run with -ClearCache to delete it, -Resume to continue it, or pass a different -RepoId."
-}
-
-$useAmp  = if ($NoAmp)           { "false" } else { "true" }
-$display = if ($NoDisplay)       { "false" } else { "true" }
-$goHome  = if ($NoReturnToStart) { "false" } else { "true" }
-
-$cameras = "{gripper_cam: {type: opencv, index_or_path: $GripperCamIndex, width: 640, height: 480, fps: $Fps, fourcc: MJPG}, " +
-           "top_cam: {type: opencv, index_or_path: $TopCamIndex, width: 640, height: 480, fps: $Fps, fourcc: MJPG}}"
-
 $cmd = @(
-    "-m", "lerobot.scripts.lerobot_rollout",
-    "--strategy.type=episodic",
-    "--robot.type=so101_follower",
-    "--robot.port=$Port",
-    "--robot.id=$RobotId",
-    "--robot.calibration_dir=$CalibDir",
-    "--robot.cameras=$cameras",
-    "--policy.path=$Checkpoint",
-    "--policy.device=$Device",
-    "--policy.use_amp=$useAmp",
-    "--fps=$Fps",
-    "--dataset.fps=$Fps",
-    "--dataset.repo_id=$RepoId",
-    "--dataset.no_stamp=true",                            # keep the protocol's eval_* names (0.6.1 would timestamp them)
-    "--dataset.num_episodes=$NumEpisodes",
-    "--dataset.single_task=$Task",
-    "--display_cameras=$display",
-    "--strategy.reset_to_initial_position=$goHome",       # arm back to start pose between episodes
-    "--return_to_initial_position=$goHome"                # ... and at the end of the session
+    "scripts/run_benchmark.py",
+    "--condition", $Condition,
+    "--workbook", $Workbook,
+    "--task", $Task,
+    "--max-attempts", $MaxAttempts,
+    "--smolvla-inference", $SmolVLAInference,
+    "--rtc-execution-horizon", $RtcExecutionHorizon,
+    "--rtc-queue-threshold", $RtcQueueThreshold,
+    "--repo-prefix", $RepoPrefix,
+    "--log", $LogPath,
+    "--act-path", $ActCheckpoint,
+    "--smolvla-path", $SmolVLACheckpoint,
+    "--device", $Device,
+    "--denoise-steps", $DenoiseSteps,
+    "--port", $Port,
+    "--robot-id", $RobotId,
+    "--calib-dir", $CalibDir,
+    "--gripper-cam", $GripperCamIndex,
+    "--top-cam", $TopCamIndex,
+    "--fps", $Fps,
+    "--voice-rate", $VoiceRate
 )
+if ($NoAmp)     { $cmd += "--no-amp" }
+if ($NoDisplay) { $cmd += "--no-display" }
+if ($NoVoice)   { $cmd += "--no-voice" }
+if ($PushToHub) { $cmd += "--push-to-hub" }
 
-if (-not [string]::IsNullOrEmpty($RenameMap)) { $cmd += "--rename_map=$RenameMap" }
-if ($EpisodeTime -ne 0) { $cmd += "--dataset.episode_time_s=$EpisodeTime" }
-if ($ResetTime -ne 0)   { $cmd += "--dataset.reset_time_s=$ResetTime" }
-if ($CompilePolicy) {
-    # Windows has no Triton, so the default inductor backend can't compile; cudagraphs replays the
-    # captured CUDA graph instead. 5 warmup inferences, as before, so the graph is built pre-episode.
-    $cmd += "--use_torch_compile=true", "--torch_compile_backend=cudagraphs", "--compile_warmup_inferences=5"
-}
-if ($DenoiseSteps -gt 0) { $cmd += "--policy.num_steps=$DenoiseSteps" }
-if ($InterpolationMultiplier -gt 1) { $cmd += "--interpolation_multiplier=$InterpolationMultiplier" }
-if ($Resume) {
-    $cmd += "--resume=true"
-    # resume() refuses to run without an explicit root (it must not write into
-    # the Hub snapshot cache); point it at the dataset's recording cache dir.
-    $cmd += "--dataset.root=$CacheDir"
-}
-
-Write-Host "=== $($Policy.ToUpper()) eval inference ($Mode tab) ===" -ForegroundColor Cyan
-Write-Host "checkpoint : $Checkpoint"
-Write-Host "dataset    : $RepoId   episodes: $NumEpisodes"
-Write-Host "cameras    : gripper=$GripperCamIndex  top=$TopCamIndex  @ ${Fps}fps"
-if ($RenameMap) { Write-Host "rename     : $RenameMap" }
-Write-Host "amp        : $useAmp   display: $display   compile: $($CompilePolicy.IsPresent)"
+Write-Host "=== Paired benchmark: condition $Condition$(if ($Sanity) { ' (SANITY - scratch workbook)' }) ===" -ForegroundColor Cyan
+Write-Host "workbook: $Workbook"
+Write-Host "ACT     : $ActCheckpoint"
+Write-Host "SmolVLA : $SmolVLACheckpoint"
+Write-Host "task    : $Task"
+Write-Host "stopping: $(if ($MaxAttempts) { "$MaxAttempts grasp attempts" } else { 'no attempt limit' }) (same for both models)"
+Write-Host "infer   : ACT sync, SmolVLA $SmolVLAInference$(if ($SmolVLAInference -eq 'rtc') { " (horizon $RtcExecutionHorizon, queue threshold $RtcQueueThreshold)" })" -ForegroundColor $(if ($SmolVLAInference -eq "rtc") { "Yellow" } else { "Gray" })
+Write-Host "datasets: $RepoPrefix-{act,smolvla}-c$Condition"
 Write-Host ""
 Write-Host "$Python $($cmd -join ' ')" -ForegroundColor DarkGray
 Write-Host ""

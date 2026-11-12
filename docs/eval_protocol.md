@@ -91,7 +91,7 @@ On success, leave `failure_mode` empty or use `-`.
 
 | Policy | Checkpoint step / tag | Train data (HF id) | Notes |
 |--------|------------------------|--------------------|-------|
-| ACT | `030000` | `aakashv100/so101-pick-place-positions` | Locked for Pose A real eval. The original checkpoint was lost before any trial was scored; retrained 2026-10-16 with the same data and step count (W&B `lup7vvit`). Hub: `aakashv100/act_so101_pick_place_positions` (root = 030000); local `outputs/train/act_so101_pick_place_positions_retrain2/checkpoints/030000/pretrained_model` |
+| ACT | `030000` | `aakashv100/so101-pick-place-positions` | Locked for Pose A real eval. The original checkpoint was lost before any trial was scored; retrained 2026-10-16 with the same data and step count (W&B `lup7vvit`). Hub: `aakashv100/act_so101_pick_place_positions` (root = 030000); local copy deleted 2026-10-23, load from the Hub (untrimmed data) |
 | SmolVLA | _TBD before first SmolVLA eval_ | _TBD_ | |
 
 ---

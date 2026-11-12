@@ -243,11 +243,15 @@ def build_rollout_context(
     teleop_action_processor: RobotProcessorPipeline | None = None,
     robot_action_processor: RobotProcessorPipeline | None = None,
     robot_observation_processor: RobotProcessorPipeline | None = None,
+    hardware: HardwareContext | None = None,
 ) -> RolloutContext:
     """Wire up policy, processors, hardware, dataset, and inference engine.
 
     The order is policy-first / hardware-last so a bad ``--policy.path``
     fails fast without touching the robot.
+
+    Pass ``hardware`` from an earlier context to reuse its connected robot
+    instead of connecting again (e.g. several policies sharing one arm).
     """
     is_rtc = isinstance(cfg.inference, RTCInferenceConfig)
 
@@ -307,20 +311,26 @@ def build_rollout_context(
         robot_observation_processor = robot_observation_processor or _o
 
     # --- 3. Hardware (heaviest side-effect, deferred) -----------------
-    logger.info("Connecting robot (%s)...", cfg.robot.type if cfg.robot else "?")
-    robot = make_robot_from_config(cfg.robot)
-    robot.connect()
-    logger.info("Robot connected: %s", robot.name)
+    if hardware is not None:
+        robot_wrapper = hardware.robot_wrapper
+        robot = robot_wrapper.inner
+        initial_position = hardware.initial_position
+        logger.info("Reusing connected robot: %s", robot.name)
+    else:
+        logger.info("Connecting robot (%s)...", cfg.robot.type if cfg.robot else "?")
+        robot = make_robot_from_config(cfg.robot)
+        robot.connect()
+        logger.info("Robot connected: %s", robot.name)
 
-    # Store the initial joint positions so we can return to a safe pose on shutdown.
-    initial_obs = robot.get_observation()
-    initial_position = {k: v for k, v in initial_obs.items() if k.endswith(".pos")}
-    logger.info("Captured initial robot position (%d keys)", len(initial_position))
+        # Store the initial joint positions so we can return to a safe pose on shutdown.
+        initial_obs = robot.get_observation()
+        initial_position = {k: v for k, v in initial_obs.items() if k.endswith(".pos")}
+        logger.info("Captured initial robot position (%d keys)", len(initial_position))
 
-    robot_wrapper = ThreadSafeRobot(robot)
+        robot_wrapper = ThreadSafeRobot(robot)
 
-    teleop = None
-    if cfg.teleop is not None:
+    teleop = hardware.teleop if hardware is not None else None
+    if hardware is None and cfg.teleop is not None:
         logger.info("Connecting teleoperator (%s)...", cfg.teleop.type if cfg.teleop else "?")
         teleop = make_teleoperator_from_config(cfg.teleop)
         teleop.connect()
